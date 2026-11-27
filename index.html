@@ -70,7 +70,13 @@
   th, td { border: 1px solid #d9dde3; padding: 4px; vertical-align: top; font-size: 13px; }
   th { background: #eef0f3; text-align: left; }
   td textarea, td input[type=text], td select { width: 100%; }
-  td textarea { min-height: 48px; resize: vertical; }
+  td textarea { min-height: 48px; resize: none; overflow: hidden; }
+  .md-view {
+    display: block; box-sizing: border-box; width: 100%; min-height: 48px;
+    padding: 2px; border: 1px solid #767676; border-radius: 2px; background: #fff;
+    font: inherit; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
+    cursor: text;
+  }
   tr.prio-1 { background: #fef2f2; } tr.prio-1 td:first-child { border-left: 6px solid #dc2626; }
   tr.prio-2 { background: #fff7ed; } tr.prio-2 td:first-child { border-left: 6px solid #f59e0b; }
   tr.prio-3 { background: #eff6ff; } tr.prio-3 td:first-child { border-left: 6px solid #3b82f6; }
@@ -93,7 +99,7 @@
   tr.group-status-dropped  td { background: #4b5563; }
   th.sort-active { background: #dbeafe; border-bottom: 3px solid #2563eb; font-weight: 700; }
   td.sort-active { box-shadow: inset 0 0 0 9999px rgba(37, 99, 235, 0.08); }
-  td.sort-active textarea, td.sort-active select { background: rgba(255, 255, 255, 0.65); }
+  td.sort-active textarea, td.sort-active select, td.sort-active .md-view { background: rgba(255, 255, 255, 0.65); }
   select.status-proposed { background: #fef9c3; }
   select.status-agreed { background: #ddd6fe; }
   select.status-done { background: #bbf7d0; }
@@ -117,7 +123,7 @@
   td.actions { white-space: nowrap; text-align: right; }
   td.actions button { padding: 4px 8px; }
   td.actions button + button { margin-left: 4px; }
-  textarea.just-saved, select.just-saved { box-shadow: 0 0 0 2px #86efac; transition: box-shadow 0.2s ease; }
+  textarea.just-saved, select.just-saved, .md-view.just-saved { box-shadow: 0 0 0 2px #86efac; transition: box-shadow 0.2s ease; }
   th.hidden-col, td.hidden-col { display: none; }
   .colprefs { position: relative; }
   .colprefs-panel {
@@ -1654,8 +1660,10 @@ async function saveCellValue(value, field, id, el) {
 }
 
 function flashSaved(el) {
-  el.classList.add("just-saved");
-  setTimeout(function () { el.classList.remove("just-saved"); }, 700);
+  // If the textarea is hidden (we are showing the formatted view), flash the view instead
+  const target = (el._view && el.style.display === "none") ? el._view : el;
+  target.classList.add("just-saved");
+  setTimeout(function () { target.classList.remove("just-saved"); }, 700);
   updateLastSaved();
 }
 
@@ -2771,12 +2779,90 @@ function wrapCell(element) {
   return td;
 }
 
+// Makes a textarea exactly as tall as its text, so no scrollbar and no manual resizing.
+// We set the height to "auto" first so the box can shrink again when text is deleted.
+// offsetHeight - clientHeight is the border size (the textarea uses border-box sizing).
+function autoSize(ta) {
+  ta.style.height = "auto";
+  ta.style.height = (ta.scrollHeight + ta.offsetHeight - ta.clientHeight) + "px";
+}
+
+// Turns plain text into safe HTML with **bold** and *italic*.
+// Step 1: escape &, <, > and quotes so nobody can inject HTML into the page.
+// Step 2: replace **text** with <strong> (no space allowed right after/before the stars).
+// Step 3: replace *text* with <em>. The star must not touch a letter or digit on the outside,
+//         so things like 2*3 or a*b*c are left alone.
+function mdToHtml(text) {
+  let s = String(text === undefined || text === null ? "" : text);
+  s = s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  s = s.replace(/\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^A-Za-z0-9æøåÆØÅ*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![A-Za-z0-9æøåÆØÅ*])/g,
+                "$1<em>$2</em>");
+  return s;
+}
+
+// A text field with two modes:
+//  - view mode: shows the text formatted (bold/italic). This is what you see normally.
+//  - edit mode: shows the real textarea with the raw text. You get here by clicking the view
+//    (or tabbing into it), and you leave it again when the textarea loses focus.
+// The saved value is always the raw text from the textarea, so export/import is unchanged.
 function makeTextarea(field, r) {
-  const el = document.createElement("textarea");
-  el.value = r[field] || "";
-  el.dataset.field = field;
-  el.dataset.id = r.id;
-  return el;
+  const wrap = document.createElement("div");
+
+  const ta = document.createElement("textarea");
+  ta.value = r[field] || "";
+  ta.dataset.field = field;
+  ta.dataset.id = r.id;
+  ta.style.display = "none";
+
+  const view = document.createElement("div");
+  view.className = "md-view";
+  view.tabIndex = 0;
+  view.innerHTML = mdToHtml(ta.value);
+
+  // flashSaved() uses this link to flash the view when the textarea is hidden
+  ta._view = view;
+
+  // true while the mouse button is pressed on the view (used to tell mouse focus from Tab focus)
+  let fromMouse = false;
+
+  function enterEdit() {
+    view.style.display = "none";
+    ta.style.display = "block";
+    autoSize(ta);
+    ta.focus();
+    const end = ta.value.length;
+    try { ta.setSelectionRange(end, end); } catch (err) { /* ignore */ }
+  }
+
+  view.addEventListener("mousedown", function () { fromMouse = true; });
+  view.addEventListener("blur", function () { fromMouse = false; });
+  // Tab key: focus arrives without the mouse, so go straight into edit mode
+  view.addEventListener("focus", function () {
+    if (!fromMouse) { enterEdit(); }
+  });
+  // Mouse click: only edit if the user did not just select text (they may want to copy it)
+  view.addEventListener("click", function () {
+    fromMouse = false;
+    const selected = window.getSelection ? window.getSelection().toString() : "";
+    if (selected !== "") { return; }
+    enterEdit();
+  });
+
+  // Grow or shrink the box while typing
+  ta.addEventListener("input", function () { autoSize(ta); });
+
+  // Leaving the textarea: show the formatted text again
+  ta.addEventListener("blur", function () {
+    view.innerHTML = mdToHtml(ta.value);
+    ta.style.display = "none";
+    view.style.display = "";
+  });
+
+  wrap.appendChild(ta);
+  wrap.appendChild(view);
+  return wrap;
 }
 
 function makeSelect(field, options, r, labelFor) {
